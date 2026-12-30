@@ -1,0 +1,544 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>3D Dot Globe</title>
+  <style>
+    *, *::before, *::after {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+    }
+
+    html, body {
+      width: 100%;
+      height: 100%;
+      background: #000000;
+      overflow: hidden;
+      display: grid;
+      place-items: center;
+      font-family: "Inter", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      transition: background 0.3s ease;
+    }
+
+    body.light-mode {
+      background: #f5f5f7;
+    }
+
+    canvas {
+      display: block;
+      width: 100vw;
+      height: 100vh;
+      cursor: grab;
+      touch-action: none;
+    }
+
+    canvas.dragging {
+      cursor: grabbing;
+    }
+  </style>
+</head>
+<body>
+  <!-- Full-viewport responsive canvas for the 3D dot globe -->
+  <canvas id="globe"></canvas>
+
+  <script>
+    (function () {
+      const canvas = document.getElementById("globe");
+
+      if (!canvas || !canvas.getContext) return;
+      const ctx = canvas.getContext("2d");
+      if (!ctx) return;
+
+      // Viewport and interaction state
+      let width = 1;
+      let height = 1;
+      let dpr = 1;
+      let isLightMode = false;
+      let showLines = false;
+      let rizzEnabled = true;
+      let autoAnimate = true; // Independent whole-globe counter-clockwise roll starts On
+      let viewLocked = false;
+      let isDragging = false;
+      let lastPointerX = 0;
+      let lastPointerY = 0;
+
+      // Resize canvas cleanly with HiDPI scaling (capped at 2)
+      function resize() {
+        width = Math.max(1, window.innerWidth || document.documentElement.clientWidth || 1);
+        height = Math.max(1, window.innerHeight || document.documentElement.clientHeight || 1);
+        dpr = Math.min(Math.max(1, window.devicePixelRatio || 1), 2);
+        canvas.width = Math.max(1, Math.floor(width * dpr));
+        canvas.height = Math.max(1, Math.floor(height * dpr));
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      }
+
+      window.addEventListener("resize", resize);
+      resize();
+
+      // 32-point evenly spaced 4-row (1..4) x 8-wing/column (A..H) latitude-longitude sphere grid
+      const RIZZ_COLS = ["A", "B", "C", "D", "E", "F", "G", "H"];
+      const ROWS = 4;
+      const COLS = 8;
+      const COUNT = ROWS * COLS;
+      const points = [];
+      const gridCellToIndex = {};
+      const indexToMeta = new Array(COUNT);
+
+      const latitudes = [
+        -Math.PI * 0.34,
+        -Math.PI * 0.11,
+        Math.PI * 0.11,
+        Math.PI * 0.34
+      ];
+
+      let idxCounter = 0;
+      for (let r = 0; r < ROWS; r++) {
+        const lat = latitudes[r];
+        const y = Math.sin(lat);
+        const radiusAtY = Math.cos(lat);
+        const rowNum = r + 1;
+
+        for (let c = 0; c < COLS; c++) {
+          const theta = (c / COLS) * Math.PI * 2 - Math.PI * 0.5;
+          const colLetter = RIZZ_COLS[c];
+          const label = colLetter + rowNum;
+
+          points.push({
+            x: Math.cos(theta) * radiusAtY,
+            y: y,
+            z: Math.sin(theta) * radiusAtY,
+            baseRadius: 6.5,
+            phase: (idxCounter / COUNT) * Math.PI * 2
+          });
+
+          gridCellToIndex[label] = idxCounter;
+          indexToMeta[idxCounter] = { label: label, col: colLetter, row: rowNum };
+          idxCounter += 1;
+        }
+      }
+
+      // Initial / Normal View
+      const COMPASS_ZERO_YAW = Math.PI;
+      const NORMAL_VIEW = {
+        yaw: COMPASS_ZERO_YAW - (11 * Math.PI) / 180,
+        pitch: (-7 * Math.PI) / 180,
+        roll: 0
+      };
+
+      let currentYaw = NORMAL_VIEW.yaw;
+      let currentPitch = NORMAL_VIEW.pitch;
+      let currentRoll = NORMAL_VIEW.roll;
+
+      // Easing helpers
+      function easeOutCubic(x) {
+        const t = Math.max(0, Math.min(1, Number.isFinite(x) ? x : 0));
+        return 1 - Math.pow(1 - t, 3);
+      }
+
+      function easeInOutCubic(x) {
+        const t = Math.max(0, Math.min(1, Number.isFinite(x) ? x : 0));
+        return t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
+      }
+
+      // 3D rotation helpers
+      function rotateY(p, angle) {
+        const c = Math.cos(angle);
+        const s = Math.sin(angle);
+        return { x: p.x * c + p.z * s, y: p.y, z: -p.x * s + p.z * c };
+      }
+
+      function rotateX(p, angle) {
+        const c = Math.cos(angle);
+        const s = Math.sin(angle);
+        return { x: p.x, y: p.y * c - p.z * s, z: p.y * s + p.z * c };
+      }
+
+      // Rotate vector p around an arbitrary unit axis by angle radians (Rodrigues' formula)
+      function rotateAroundAxis(p, axis, angle) {
+        const len = Math.hypot(axis.x, axis.y, axis.z) || 1;
+        const ux = axis.x / len;
+        const uy = axis.y / len;
+        const uz = axis.z / len;
+        const c = Math.cos(angle);
+        const s = Math.sin(angle);
+        const dot = ux * p.x + uy * p.y + uz * p.z;
+        const cx = uy * p.z - uz * p.y;
+        const cy = uz * p.x - ux * p.z;
+        const cz = ux * p.y - uy * p.x;
+        return {
+          x: p.x * c + cx * s + ux * dot * (1 - c),
+          y: p.y * c + cy * s + uy * dot * (1 - c),
+          z: p.z * c + cz * s + uz * dot * (1 - c)
+        };
+      }
+
+      // Perspective projection onto 2D screen coordinates
+      function projectPoint(p, yaw, pitch, roll, globeRadius, cx, cy) {
+        let v = rotateY(p, yaw);
+        v = rotateX(v, pitch);
+        const cr = Math.cos(roll);
+        const sr = Math.sin(roll);
+        const rx = v.x * cr - v.y * sr;
+        const ry = v.x * sr + v.y * cr;
+        const fov = 2.8;
+        const denom = Math.max(0.25, fov - v.z * 0.8);
+        const perspective = fov / denom;
+        return {
+          sx: cx + rx * globeRadius * perspective,
+          sy: cy + ry * globeRadius * perspective,
+          z: v.z,
+          perspective: perspective
+        };
+      }
+
+      function uniqueIndices(indices) {
+        return Array.from(new Set(indices.filter((idx) => Number.isInteger(idx) && idx >= 0 && idx < COUNT)));
+      }
+
+      function getWingPairAxis(colIndex) {
+        const theta = (colIndex / COLS) * Math.PI * 2 - Math.PI * 0.5;
+        return { x: -Math.sin(theta), y: 0, z: Math.cos(theta) };
+      }
+
+      function getWingPairIndices(col1Index, col2Index) {
+        const c1 = RIZZ_COLS[col1Index];
+        const c2 = RIZZ_COLS[col2Index];
+        return uniqueIndices([
+          gridCellToIndex[c1 + "1"], gridCellToIndex[c1 + "2"], gridCellToIndex[c1 + "3"], gridCellToIndex[c1 + "4"],
+          gridCellToIndex[c2 + "1"], gridCellToIndex[c2 + "2"], gridCellToIndex[c2 + "3"], gridCellToIndex[c2 + "4"]
+        ]);
+      }
+
+      function getPatchCentroidAxis(indices) {
+        let sx = 0, sy = 0, sz = 0;
+        for (let i = 0; i < indices.length; i++) {
+          const p = points[indices[i]];
+          if (!p) continue;
+          sx += p.x; sy += p.y; sz += p.z;
+        }
+        const len = Math.hypot(sx, sy, sz) || 1;
+        return { x: sx / len, y: sy / len, z: sz / len };
+      }
+
+      const patchAB23Indices = uniqueIndices([gridCellToIndex.A2, gridCellToIndex.A3, gridCellToIndex.B3, gridCellToIndex.B2]);
+      const patchEF23Indices = uniqueIndices([gridCellToIndex.E2, gridCellToIndex.E3, gridCellToIndex.F3, gridCellToIndex.F2]);
+      const row2RingIndices = uniqueIndices([
+        gridCellToIndex.A2, gridCellToIndex.B2, gridCellToIndex.C2, gridCellToIndex.D2,
+        gridCellToIndex.E2, gridCellToIndex.F2, gridCellToIndex.G2, gridCellToIndex.H2
+      ]);
+
+      // Phase 1: Motion Rizz cycle timing (0.20s spin + 0.14s pause per step)
+      const RIZZ_SPIN_DURATION = 0.20;
+      const RIZZ_PAUSE_DURATION = 0.14;
+      const RIZZ_STEP_DURATION = RIZZ_SPIN_DURATION + RIZZ_PAUSE_DURATION;
+
+      const RIZZ_POOL = [
+        { name: "Wings A & E → A", indices: getWingPairIndices(0, 4), axis: getWingPairAxis(0), dir: 1 },
+        { name: "Wings B & F → B", indices: getWingPairIndices(1, 5), axis: getWingPairAxis(1), dir: 1 },
+        { name: "Wings C & G → C", indices: getWingPairIndices(2, 6), axis: getWingPairAxis(2), dir: 1 },
+        { name: "Wings D & H → D", indices: getWingPairIndices(3, 7), axis: getWingPairAxis(3), dir: 1 },
+        { name: "Patch A2-A3-B3-B2", indices: patchAB23Indices, axis: getPatchCentroidAxis(patchAB23Indices), dir: 1 },
+        { name: "Wings E & A ← E", indices: getWingPairIndices(4, 0), axis: getWingPairAxis(0), dir: -1 },
+        { name: "Wings F & B ← F", indices: getWingPairIndices(5, 1), axis: getWingPairAxis(1), dir: -1 },
+        { name: "Wings G & C ← G", indices: getWingPairIndices(6, 2), axis: getWingPairAxis(2), dir: -1 },
+        { name: "Wings H & D ← H", indices: getWingPairIndices(7, 3), axis: getWingPairAxis(3), dir: -1 },
+        { name: "Patch E2-E3-F3-F2", indices: patchEF23Indices, axis: getPatchCentroidAxis(patchEF23Indices), dir: -1 }
+      ];
+
+      const MANDATORY_RIZZ_STEP = {
+        name: "Row 2 Ring (A2–H2)",
+        indices: row2RingIndices,
+        axis: { x: 0, y: 1, z: 0 },
+        dir: 1
+      };
+
+      function buildRizzCycle() {
+        const candidates = RIZZ_POOL.slice();
+        for (let i = candidates.length - 1; i > 0; i--) {
+          const j = Math.floor(Math.random() * (i + 1));
+          const temp = candidates[i];
+          candidates[i] = candidates[j];
+          candidates[j] = temp;
+        }
+        const picked = candidates.slice(0, 5).map((step, i) => ({
+          ...step,
+          label: `Motion Rizz ${i + 1}/6 · ${step.name}`
+        }));
+        picked.push({
+          ...MANDATORY_RIZZ_STEP,
+          label: `Motion Rizz 6/6 (Mandatory) · ${MANDATORY_RIZZ_STEP.name}`
+        });
+        return picked;
+      }
+
+      let rizzCycle = buildRizzCycle();
+      let rizzCyclePos = 0;
+
+      // Timing and strict two-phase sequential state: "rizz" -> "randomTrick" -> loop
+      const INTRO_DURATION = 0.6;
+      const startTime = performance.now();
+      let introStartTime = startTime;
+      let lastFrameTime = startTime;
+      let rizzStepStartTime = startTime;
+
+      let motionPhase = "rizz"; // "rizz" | "randomTrick"
+
+      // Phase 2: Random Trick motion state (strictly isolated from Phase 1)
+      const MAX_PITCH = 0.65; // ~±37° so poles never face directly at screen
+      const WAIT_DURATION = 0.65; // Hold after each random trick rotation
+      const RANDOM_TRICK_COUNT = 5; // 5 full Random Trick iterations per cycle
+      let trickIteration = 0; // 0..RANDOM_TRICK_COUNT (displays as 1/5..5/5)
+      let trickSubPhase = "rotating"; // "rotating" | "waiting"
+      let trickPhaseStartTime = startTime;
+      let moveDuration = 0.7;
+
+      let fromYaw = currentYaw;
+      let fromPitch = currentPitch;
+      let targetYaw = currentYaw;
+      let targetPitch = currentPitch;
+
+      function pickNextRandomTarget(now) {
+        fromYaw = currentYaw;
+        fromPitch = currentPitch;
+
+        const yawStep = (Math.random() < 0.5 ? -1 : 1) * (1.2 + Math.random() * 2.2);
+        let nextPitch = (Math.random() * 2 - 1) * MAX_PITCH;
+        if (Math.abs(nextPitch - fromPitch) < 0.25) {
+          nextPitch = fromPitch >= 0
+            ? -MAX_PITCH * (0.5 + Math.random() * 0.5)
+            : MAX_PITCH * (0.5 + Math.random() * 0.5);
+        }
+
+        targetYaw = fromYaw + yawStep;
+        targetPitch = Math.max(-MAX_PITCH, Math.min(MAX_PITCH, nextPitch));
+        moveDuration = 0.5 + Math.random() * 0.3;
+        trickSubPhase = "rotating";
+        trickPhaseStartTime = now;
+      }
+
+      function startRandomTrickBlock(now) {
+        trickIteration = 1;
+        motionPhase = "randomTrick";
+        pickNextRandomTarget(now);
+      }
+
+      function resetToNormalView() {
+        currentYaw = NORMAL_VIEW.yaw;
+        currentPitch = NORMAL_VIEW.pitch;
+        currentRoll = NORMAL_VIEW.roll;
+        fromYaw = currentYaw;
+        fromPitch = currentPitch;
+        targetYaw = currentYaw;
+        targetPitch = currentPitch;
+        trickIteration = 0;
+        trickSubPhase = "waiting";
+        trickPhaseStartTime = performance.now();
+      }
+
+      function resetSimulation() {
+        const now = performance.now();
+        introStartTime = now;
+        lastFrameTime = now;
+        rizzCycle = buildRizzCycle();
+        rizzCyclePos = 0;
+        rizzStepStartTime = now;
+        resetToNormalView();
+        if (rizzEnabled) {
+          motionPhase = "rizz";
+        } else {
+          startRandomTrickBlock(now);
+        }
+      }
+
+      // Interactive drag-to-rotate via Pointer Events
+      canvas.addEventListener("pointerdown", (e) => {
+        if (viewLocked) return;
+        isDragging = true;
+        lastPointerX = e.clientX;
+        lastPointerY = e.clientY;
+        canvas.classList.add("dragging");
+        if (canvas.setPointerCapture) {
+          try { canvas.setPointerCapture(e.pointerId); } catch (_) {}
+        }
+      });
+
+      canvas.addEventListener("pointermove", (e) => {
+        if (!isDragging || viewLocked) return;
+        const dx = e.clientX - lastPointerX;
+        const dy = e.clientY - lastPointerY;
+        lastPointerX = e.clientX;
+        lastPointerY = e.clientY;
+        currentYaw += dx * 0.009;
+        currentPitch += dy * 0.009;
+      });
+
+      function stopDragging(e) {
+        if (!isDragging) return;
+        isDragging = false;
+        canvas.classList.remove("dragging");
+        if (e && canvas.releasePointerCapture) {
+          try { canvas.releasePointerCapture(e.pointerId); } catch (_) {}
+        }
+      }
+
+      canvas.addEventListener("pointerup", stopDragging);
+      canvas.addEventListener("pointercancel", stopDragging);
+      canvas.addEventListener("pointerleave", stopDragging);
+
+      function getBaseRgb() {
+        return isLightMode ? [24, 24, 28] : [244, 244, 246];
+      }
+
+      function render(now) {
+        try {
+          if (width <= 0 || height <= 0) {
+            requestAnimationFrame(render);
+            return;
+          }
+
+          const safeNow = Number.isFinite(now) ? now : performance.now();
+          const dt = Math.max(0, Math.min(0.05, (safeNow - lastFrameTime) * 0.001));
+          lastFrameTime = safeNow;
+
+          // Solid background matching active theme
+          ctx.fillStyle = isLightMode ? "#f5f5f7" : "#000000";
+          ctx.fillRect(0, 0, width, height);
+
+          // 0.6s ease-out intro expand from center dot
+          const introElapsed = Math.max(0, (safeNow - introStartTime) * 0.001);
+          const expand = easeOutCubic(introElapsed / INTRO_DURATION);
+          const globeRadius = Math.max(0, Math.min(width, height) * 0.22 * expand);
+          const cx = width * 0.5;
+          const cy = height * 0.5;
+
+          // Independent Whole Spin: continuous counter-clockwise 2D screen-space roll
+          if (autoAnimate && !viewLocked && !isDragging) {
+            const rollSpeed = 0.72;
+            currentRoll -= rollSpeed * dt;
+          }
+
+          // Strict sequential two-phase state machine (ZERO mixing between Phase 1 and Phase 2)
+          if (motionPhase === "rizz") {
+            if (!rizzEnabled) {
+              startRandomTrickBlock(safeNow);
+            } else {
+              // Phase 1: currentYaw and currentPitch stay locked
+              const stepElapsed = Math.max(0, (safeNow - rizzStepStartTime) * 0.001);
+              if (stepElapsed >= RIZZ_STEP_DURATION) {
+                rizzCyclePos += 1;
+                if (rizzCyclePos >= rizzCycle.length) {
+                  // All 6 Rizz steps (including step 6/6 pause) complete -> enter Phase 2 (5 iterations)
+                  startRandomTrickBlock(safeNow);
+                } else {
+                  rizzStepStartTime = safeNow;
+                }
+              }
+            }
+          } else if (motionPhase === "randomTrick" && !isDragging) {
+            // Phase 2: ZERO Rizz deformation or Rizz glow; runs 5 full iterations per block
+            const trickElapsed = Math.max(0, (safeNow - trickPhaseStartTime) * 0.001);
+            if (trickSubPhase === "rotating") {
+              const progress = Math.min(1, trickElapsed / moveDuration);
+              const eased = easeInOutCubic(progress);
+              currentYaw = fromYaw + (targetYaw - fromYaw) * eased;
+              currentPitch = fromPitch + (targetPitch - fromPitch) * eased;
+
+              if (progress >= 1) {
+                currentYaw = targetYaw;
+                currentPitch = targetPitch;
+                trickSubPhase = "waiting";
+                trickPhaseStartTime = safeNow;
+              }
+            } else if (trickSubPhase === "waiting" && trickElapsed >= WAIT_DURATION) {
+              if (trickIteration < RANDOM_TRICK_COUNT) {
+                trickIteration += 1;
+                pickNextRandomTarget(safeNow);
+              } else if (rizzEnabled) {
+                rizzCycle = buildRizzCycle();
+                rizzCyclePos = 0;
+                rizzStepStartTime = safeNow;
+                trickIteration = 0;
+                motionPhase = "rizz";
+              } else {
+                startRandomTrickBlock(safeNow);
+              }
+            }
+          }
+
+          // Apply Rizz deformation ONLY during Phase 1 (no glow effect)
+          const inRizz = rizzEnabled && motionPhase === "rizz";
+          const activeRizzStep = inRizz ? rizzCycle[Math.min(rizzCyclePos, rizzCycle.length - 1)] : null;
+          const rizzElapsed = inRizz ? Math.max(0, (safeNow - rizzStepStartTime) * 0.001) : 0;
+          const rizzSpinT = inRizz ? Math.min(1, rizzElapsed / RIZZ_SPIN_DURATION) : 0;
+          const rizzAngle = easeInOutCubic(rizzSpinT) * Math.PI * 2;
+          const activeRizzSet = activeRizzStep ? new Set(activeRizzStep.indices) : null;
+
+          const projectedByIndex = points.map((p, idx) => {
+            let localP = p;
+            const isSelected = Boolean(inRizz && activeRizzStep && activeRizzSet && activeRizzSet.has(idx));
+
+            if (isSelected) {
+              localP = rotateAroundAxis(p, activeRizzStep.axis, rizzAngle * (activeRizzStep.dir || 1));
+            }
+
+            const pr = projectPoint(localP, currentYaw, currentPitch, currentRoll, globeRadius, cx, cy);
+
+            return {
+              idx: idx,
+              sx: pr.sx,
+              sy: pr.sy,
+              z: pr.z,
+              perspective: pr.perspective,
+              baseRadius: p.baseRadius,
+              isSelected: isSelected
+            };
+          });
+
+          // Depth-sort back-to-front (painter's algorithm)
+          const projected = projectedByIndex.slice().sort((a, b) => a.z - b.z);
+
+          // Optional connecting lines
+          if (showLines && expand > 0.08) {
+            const [lr, lg, lb] = getBaseRgb();
+            ctx.lineWidth = 0.7;
+            for (let i = 0; i < projected.length; i++) {
+              const a = projected[i];
+              for (let j = i + 1; j < projected.length; j++) {
+                const b = projected[j];
+                const dist = Math.hypot(a.sx - b.sx, a.sy - b.sy);
+                if (dist > globeRadius * 0.85) continue;
+                const avgDepth = ((a.z + b.z) * 0.5 + 1) * 0.5;
+                const lineAlpha = (0.03 + avgDepth * 0.1) * expand;
+                ctx.strokeStyle = `rgba(${lr}, ${lg}, ${lb}, ${lineAlpha.toFixed(3)})`;
+                ctx.beginPath();
+                ctx.moveTo(a.sx, a.sy);
+                ctx.lineTo(b.sx, b.sy);
+                ctx.stroke();
+              }
+            }
+          }
+
+          for (let i = 0; i < projected.length; i++) {
+            const p = projected[i];
+            const [r, g, b] = getBaseRgb(p.idx);
+            const depthNorm = Math.max(0, Math.min(1, (p.z + 1) * 0.5));
+            const radius = Math.max(2, p.baseRadius * p.perspective * (0.65 + depthNorm * 0.55) * (p.isSelected ? 1.25 : 1));
+            const alpha = (0.25 + depthNorm * 0.75) * Math.max(0.15, expand);
+
+            ctx.fillStyle = `rgba(${r}, ${g}, ${b}, ${alpha.toFixed(3)})`;
+            ctx.beginPath();
+            ctx.arc(p.sx, p.sy, radius, 0, Math.PI * 2);
+            ctx.fill();
+          }
+        } finally {
+          requestAnimationFrame(render);
+        }
+      }
+
+      requestAnimationFrame(render);
+    })();
+  </script>
+</body>
+</html>
